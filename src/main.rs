@@ -12,8 +12,11 @@ use log::*;
 use r413d08_lib::{protocol as proto, tokio_async_safe_client::SafeClient};
 use std::{future::Future, ops::Deref, panic, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio_modbus::{client::Context as ModbusContext, Slave};
 
 mod commandline;
+mod daemon;
+mod mqtt;
 
 fn logging_init(loglevel: LevelFilter) -> LoggerHandle {
     let log_handle = Logger::try_with_env_or_str(loglevel.as_str())
@@ -96,13 +99,43 @@ where
 {
     tokio::time::timeout(timeout, operation)
         .await
-        .with_context(|| {
-            format!(
-                "Modbus I/O timed out after {}",
-                humantime::format_duration(timeout)
-            )
-        })?
+        .with_context(|| format!("Modbus I/O timed out after {timeout:?}"))?
         .map_err(Into::into)
+}
+
+pub(crate) async fn connect_context(
+    connection: &commandline::CliConnection,
+    address_override: Option<proto::Address>,
+) -> Result<ModbusContext> {
+    match connection {
+        commandline::CliConnection::Tcp { address, slave, .. } => {
+            let socket_addr = address
+                .parse()
+                .with_context(|| format!("Cannot parse TCP address '{address}'"))?;
+            let slave = address_override.unwrap_or(*slave);
+            trace!("Connecting via TCP to {socket_addr} slave {slave}...");
+            tokio_modbus::client::tcp::connect_slave(socket_addr, Slave(*slave))
+                .await
+                .with_context(|| format!("Cannot open {socket_addr:?}"))
+        }
+        commandline::CliConnection::Rtu {
+            device, address, ..
+        } => {
+            let address = address_override.unwrap_or(*address);
+            trace!("Connecting via RTU to {device} address {address}");
+            let builder = r413d08_lib::tokio_common::serial_port_builder(device);
+            let serial =
+                tokio::task::spawn_blocking(move || tokio_serial::SerialStream::open(&builder))
+                    .await
+                    .context("Failed while opening RTU device")?
+                    .with_context(|| format!("Cannot open RTU device {device}"))?;
+
+            Ok(tokio_modbus::client::rtu::attach_slave(
+                serial,
+                Slave(*address),
+            ))
+        }
+    }
 }
 
 #[tokio::main]
@@ -111,58 +144,45 @@ async fn main() -> Result<()> {
 
     let _log_handle = logging_init(args.verbose.log_level_filter());
 
-    let (ctx, command) = match &args.connection {
-        commandline::CliConnection::Tcp {
-            address,
-            slave,
-            command,
-        } => {
-            let socket_addr = address
-                .parse()
-                .with_context(|| format!("Cannot parse TCP address '{address}'"))?;
-            trace!("Connecting via TCP to {socket_addr} slave {slave}...");
-            (
-                tokio_modbus::client::tcp::connect_slave(socket_addr, tokio_modbus::Slave(**slave))
-                    .await
-                    .with_context(|| format!("Cannot open {socket_addr:?}"))?,
-                command,
-            )
-        }
-        commandline::CliConnection::Rtu {
-            device,
-            address,
-            command,
-        } => {
-            let address = if command == &commandline::CliCommands::QueryAddress {
-                if !confirm_query_address().await? {
-                    return Ok(());
-                }
-                let broadcast_address = proto::Address::BROADCAST;
-                if address != &broadcast_address {
-                    info!("Ignore address {address} use broadcast address {broadcast_address}");
-                }
-                broadcast_address
-            } else {
-                *address
-            };
-            trace!("Connecting via RTU to {device} address {address}");
-
-            let builder = r413d08_lib::tokio_common::serial_port_builder(device);
-            let serial =
-                tokio::task::spawn_blocking(move || tokio_serial::SerialStream::open(&builder))
-                    .await
-                    .context("Failed while opening RTU device")?
-                    .with_context(|| format!("Cannot open RTU device {device}"))?;
-
-            (
-                tokio_modbus::client::rtu::attach_slave(serial, tokio_modbus::Slave(*address)),
-                command,
-            )
-        }
+    let command = match &args.connection {
+        commandline::CliConnection::Tcp { command, .. }
+        | commandline::CliConnection::Rtu { command, .. } => command,
     };
+
+    if let commandline::CliCommands::Daemon {
+        poll_interval,
+        output,
+    } = command
+    {
+        daemon::run(
+            &args.connection,
+            output.clone(),
+            *poll_interval,
+            args.timeout,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let address_override = match &args.connection {
+        commandline::CliConnection::Rtu { address, .. }
+            if command == &commandline::CliCommands::QueryAddress =>
+        {
+            if !confirm_query_address().await? {
+                return Ok(());
+            }
+            if address != &proto::Address::BROADCAST {
+                info!("Ignore address {address} use broadcast address");
+            }
+            Some(proto::Address::BROADCAST)
+        }
+        _ => None,
+    };
+    let ctx = connect_context(&args.connection, address_override).await?;
     let client = SafeClient::new(ctx);
 
     match command {
+        commandline::CliCommands::Daemon { .. } => unreachable!(),
         commandline::CliCommands::Status => {
             let rsp = with_timeout(args.timeout, client.read_ports())
                 .await

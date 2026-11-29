@@ -13,6 +13,7 @@ This Rust project enables communication with an **R413D08 8 Channel Module** usi
 - [Technical Specifications](#technical-specifications-r413d08)
 - [Installation & Compilation](#installation--compilation)
 - [Command-Line Usage](#command-line-usage)
+- [Daemon Mode](#daemon-mode)
 - [Library Usage](#library-usage)
 - [Cargo Features](#cargo-features)
 - [License](#license)
@@ -109,6 +110,65 @@ relay --help
   # Turn off relay 3
   relay rtu --address 1 off 3
   ```
+
+### Daemon Mode
+
+The daemon polls all eight relay states and reconnects to the device with an
+increasing delay capped at 30 seconds if communication is lost. Press Ctrl-C
+to stop it cleanly.
+
+- **Console output:**
+  ```sh
+  relay tcp 192.168.0.222:502 daemon --poll-interval 5s console
+  ```
+- **MQTT telemetry:**
+  ```sh
+  relay rtu --address 1 daemon --poll-interval 5s mqtt --mqtt-config mqtt.yaml
+  ```
+
+### MQTT Configuration
+
+Copy [`mqtt-example.yaml`](./mqtt-example.yaml) to `mqtt.yaml`; the daemon loads
+that file from the current directory unless `--mqtt-config <PATH>` is supplied.
+The example shows every shared setting. Invalid configuration is reported as an
+error. TLS uses Rustls, and the daemon keeps running if the broker is
+unavailable.
+
+The shared settings are `host` (`localhost`), `port` (`1883`), `tls` (`false`),
+optional `username` and `password`, `topic` (`r413d08`), `client_id`
+(`r413d08-controller`), `qos` (`0`, `1`, or `2`; default `0`), and
+`keep_alive_secs` (`30`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`,
+`MQTT_TLS`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`,
+`MQTT_QOS`, and `MQTT_KEEP_ALIVE_SECS`.
+
+All five device daemons use the same retained MQTT contract:
+
+- `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
+  `offline` is also the MQTT Last Will.
+- `<topic>/device/availability`: device status `online`/`offline`/`unknown`,
+  retained at QoS 1.
+- `<topic>/state`: retained at the configured telemetry QoS, with a JSON
+  envelope containing `schema_version`, `device`, `timestamp_unix_ms`, and
+  `values`.
+
+Example envelope shape (`values` contains device-specific readings):
+
+```json
+{
+  "schema_version": 1,
+  "device": "r413d08",
+  "timestamp_unix_ms": 1730000000000,
+  "values": {}
+}
+```
+
+#### Device-Specific MQTT Behavior
+
+The R413 `values` object contains a `ports` array with the eight relay states.
+This read-only daemon does not subscribe to MQTT control topics. The old
+`/port/{0..7}`, `/JSON`, and `/r413d08_availability` topics are no longer
+published; migrate consumers to `<topic>/state`. Hardware reconnection uses
+exponential backoff capped at 30 seconds.
 
 ## Library Usage
 

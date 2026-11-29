@@ -1,8 +1,46 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
+use fundu::{CustomDurationParser, CustomTimeUnit, Multiplier, TimeUnit::*};
 use r413d08_lib::protocol as proto;
 use std::time::Duration;
+
+use crate::mqtt::MqttConfig;
+
+static DURATION_PARSER: std::sync::LazyLock<CustomDurationParser<'static>> =
+    std::sync::LazyLock::new(|| {
+        CustomDurationParser::builder()
+            .time_units(&[
+                CustomTimeUnit::with_default(NanoSecond, &["ns", "nsec", "nanos"]),
+                CustomTimeUnit::with_default(MicroSecond, &["us", "µs", "usec"]),
+                CustomTimeUnit::with_default(MilliSecond, &["ms", "msec", "millis"]),
+                CustomTimeUnit::with_default(Second, &["s", "sec", "secs", "second", "seconds"]),
+                CustomTimeUnit::with_default(Minute, &["m", "min", "mins", "minute", "minutes"]),
+                CustomTimeUnit::with_default(Hour, &["h", "hr", "hrs", "hour", "hours"]),
+                CustomTimeUnit::with_default(Day, &["d", "day", "days"]),
+                CustomTimeUnit::with_default(Week, &["w", "week", "weeks", "wk", "wks"]),
+                CustomTimeUnit::new(
+                    Second,
+                    &["months", "month", "M"],
+                    Some(Multiplier(2_630_016, 0)),
+                ),
+                CustomTimeUnit::new(
+                    Second,
+                    &["years", "year", "yr", "yrs", "y"],
+                    Some(Multiplier(31_557_600, 0)),
+                ),
+            ])
+            .allow_time_unit_delimiter()
+            .parse_multiple(None)
+            .build()
+    });
+
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    let parsed = DURATION_PARSER
+        .parse(s)
+        .map_err(|error| error.to_string())?;
+    Duration::try_from(parsed).map_err(|error| error.to_string())
+}
 
 fn default_device_name() -> String {
     if cfg!(target_os = "windows") {
@@ -51,7 +89,28 @@ pub enum CliConnection {
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum DaemonOutput {
+    /// Continuously read relay states and print them to the console.
+    Console,
+    /// Continuously read relay states and publish them to an MQTT broker.
+    Mqtt {
+        /// MQTT broker configuration file.
+        #[arg(long, default_value_t = MqttConfig::DEFAULT_CONFIG_FILE.to_string())]
+        mqtt_config: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
 pub enum CliCommands {
+    /// Poll relay states continuously and output them to the console or MQTT.
+    Daemon {
+        /// Polling interval (for example, "2s" or "1m").
+        #[arg(value_parser = parse_duration, short, long, default_value = "5s")]
+        poll_interval: Duration,
+        #[command(subcommand)]
+        output: DaemonOutput,
+    },
+
     /// Read and display the current state (ON/OFF) of all 8 relays.
     Status,
 
@@ -134,6 +193,55 @@ pub struct CliArgs {
     pub connection: CliConnection,
 
     /// Modbus I/O timeout duration (e.g., "200ms", "1s").
-    #[arg(value_parser = humantime::parse_duration, long, default_value = "200ms")]
+    #[arg(value_parser = parse_duration, long, default_value = "200ms")]
     pub timeout: Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_human_duration_units_and_compounds() {
+        assert_eq!(parse_duration("5sec").unwrap(), Duration::from_secs(5));
+        assert_eq!(
+            parse_duration("2s 500ms").unwrap(),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(parse_duration("2h30m").unwrap(), Duration::from_secs(9000));
+        assert_eq!(
+            parse_duration("1month").unwrap(),
+            Duration::from_secs(2_630_016)
+        );
+        assert_eq!(
+            parse_duration("1year").unwrap(),
+            Duration::from_secs(31_557_600)
+        );
+    }
+
+    #[test]
+    fn parses_console_daemon_with_interval() {
+        let args = CliArgs::try_parse_from([
+            "relay",
+            "tcp",
+            "127.0.0.1:502",
+            "daemon",
+            "--poll-interval",
+            "5s",
+            "console",
+        ])
+        .unwrap();
+
+        match args.connection {
+            CliConnection::Tcp {
+                command:
+                    CliCommands::Daemon {
+                        poll_interval,
+                        output: DaemonOutput::Console,
+                    },
+                ..
+            } => assert_eq!(poll_interval, Duration::from_secs(5)),
+            _ => panic!("expected daemon console command"),
+        }
+    }
 }
