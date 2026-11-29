@@ -68,6 +68,7 @@ Ensure you have the following dependencies installed before proceeding:
 ## Command-Line Usage
 
 This tool provides a range of commands for device discovery, configuration, and data acquisition.
+The `relay` CLI uses Tokio's asynchronous Modbus clients for both TCP and RTU connections.
 
 ### Connection Types
 You can connect to the relay module via Modbus RTU (serial) or TCP.
@@ -172,7 +173,7 @@ This crate uses a feature-based system to minimize dependencies. When using it a
 
 ### Utility Features
 - **`serde`**: Implements `serde::Serialize` and `serde::Deserialize` for protocol structs.
-- **`bin-dependencies`**: All features required to build the `relay` binary.
+- **`bin-dependencies`**: All features required to build the asynchronous `relay` binary.
 
 
 
