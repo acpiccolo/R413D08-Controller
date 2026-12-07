@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/acpiccolo/R413D08-Controller/compare/v0.3.4...v0.4.0) - 2026-12-07
+
+### Added
+
+- Add daemon mode with MQTT integration
+
+### Other
+
+- *(deps)* bump crate-ci/typos from 1.52.2 to 1.53.0
+- Refactor to use async Tokio Modbus clients
+- *(deps)* update flexi_logger requirement from 0.31 to 0.32
+- *(deps)* bump crate-ci/typos from 1.52.0 to 1.52.2
+
 ## [0.3.4](https://github.com/acpiccolo/R413D08-Controller/compare/v0.3.3...v0.3.4) - 2026-11-16
 
 ### Other
