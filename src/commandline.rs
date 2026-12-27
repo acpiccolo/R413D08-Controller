@@ -1,54 +1,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
-use fundu::{CustomDurationParser, CustomTimeUnit, Multiplier, TimeUnit::*};
+pub use device_daemon_core::duration::parse_duration;
+pub use device_daemon_core::{service_cli::ServiceAction, OutputFormat};
 use r413d08_lib::protocol as proto;
-use std::time::Duration;
-
-use crate::mqtt::MqttConfig;
-
-static DURATION_PARSER: std::sync::LazyLock<CustomDurationParser<'static>> =
-    std::sync::LazyLock::new(|| {
-        CustomDurationParser::builder()
-            .time_units(&[
-                CustomTimeUnit::with_default(NanoSecond, &["ns", "nsec", "nanos"]),
-                CustomTimeUnit::with_default(MicroSecond, &["us", "µs", "usec"]),
-                CustomTimeUnit::with_default(MilliSecond, &["ms", "msec", "millis"]),
-                CustomTimeUnit::with_default(Second, &["s", "sec", "secs", "second", "seconds"]),
-                CustomTimeUnit::with_default(Minute, &["m", "min", "mins", "minute", "minutes"]),
-                CustomTimeUnit::with_default(Hour, &["h", "hr", "hrs", "hour", "hours"]),
-                CustomTimeUnit::with_default(Day, &["d", "day", "days"]),
-                CustomTimeUnit::with_default(Week, &["w", "week", "weeks", "wk", "wks"]),
-                CustomTimeUnit::new(
-                    Second,
-                    &["months", "month", "M"],
-                    Some(Multiplier(2_630_016, 0)),
-                ),
-                CustomTimeUnit::new(
-                    Second,
-                    &["years", "year", "yr", "yrs", "y"],
-                    Some(Multiplier(31_557_600, 0)),
-                ),
-            ])
-            .allow_time_unit_delimiter()
-            .parse_multiple(None)
-            .build()
-    });
-
-fn parse_duration(s: &str) -> Result<Duration, String> {
-    let parsed = DURATION_PARSER
-        .parse(s)
-        .map_err(|error| error.to_string())?;
-    Duration::try_from(parsed).map_err(|error| error.to_string())
-}
-
-fn default_device_name() -> String {
-    if cfg!(target_os = "windows") {
-        String::from("COM1")
-    } else {
-        String::from("/dev/ttyUSB0")
-    }
-}
+use std::{path::PathBuf, time::Duration};
 
 fn parse_relay(s: &str) -> Result<proto::Port, String> {
     proto::Port::try_from(clap_num::maybe_hex::<u8>(s)?).map_err(|e| format!("{e}"))
@@ -58,33 +14,38 @@ fn parse_address(s: &str) -> Result<proto::Address, String> {
     proto::Address::try_from(clap_num::maybe_hex::<u8>(s)?).map_err(|e| format!("{e}"))
 }
 
-/// Defines the connection type and parameters (Modbus TCP or RTU).
+/// Defines the connection type and parameters (Modbus TCP or RTU over serial).
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 pub enum CliConnection {
     /// Connect via Modbus/TCP.
     Tcp {
         /// TCP address (e.g. 192.168.0.222:502)
-        address: String,
+        address: Option<String>,
 
         /// Modbus slave address from 1 to 247
-        #[arg(short, long, default_value_t = proto::Address::default(), value_parser = parse_address)]
-        slave: proto::Address,
+        #[arg(short, long, value_parser = parse_address)]
+        slave: Option<proto::Address>,
 
         #[command(subcommand)]
-        command: CliCommands,
+        command: Option<CliCommands>,
     },
-    /// Connect via Modbus/RTU (Serial).
-    Rtu {
+    /// Connect via Modbus RTU over a serial port.
+    Serial {
         /// The serial device path.
-        #[arg(short, long, default_value_t = default_device_name())]
-        device: String,
+        #[arg(short, long)]
+        device: Option<String>,
 
         /// RS485 address from 1 to 247
-        #[arg(short, long, default_value_t = proto::Address::default(), value_parser = parse_address)]
-        address: proto::Address,
+        #[arg(short, long, value_parser = parse_address)]
+        address: Option<proto::Address>,
 
         #[command(subcommand)]
-        command: CliCommands,
+        command: Option<CliCommands>,
+    },
+    /// Manage an operating-system service for this configuration.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
 }
 
@@ -93,11 +54,7 @@ pub enum DaemonOutput {
     /// Continuously read relay states and print them to the console.
     Console,
     /// Continuously read relay states and publish them to an MQTT broker.
-    Mqtt {
-        /// MQTT broker configuration file.
-        #[arg(long, default_value_t = MqttConfig::DEFAULT_CONFIG_FILE.to_string())]
-        mqtt_config: String,
-    },
+    Mqtt,
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
@@ -105,14 +62,27 @@ pub enum CliCommands {
     /// Poll relay states continuously and output them to the console or MQTT.
     Daemon {
         /// Polling interval (for example, "2s" or "1m").
-        #[arg(value_parser = parse_duration, short, long, default_value = "5s")]
-        poll_interval: Duration,
+        #[arg(value_parser = parse_duration, short, long)]
+        poll_interval: Option<Duration>,
+        /// Output as a JSON document or as individual values/topics.
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
         #[command(subcommand)]
-        output: DaemonOutput,
+        output: Option<DaemonOutput>,
     },
 
     /// Read and display the current state (ON/OFF) of all 8 relays.
     Status,
+
+    /// Scan Modbus addresses for an R413D08 module.
+    Scan {
+        /// Highest Modbus address to scan (1-247).
+        #[arg(long, default_value = "247")]
+        max_address: u8,
+        /// Skip the confirmation prompt.
+        #[arg(short, long)]
+        force: bool,
+    },
 
     /// Turn a specific relay ON (Close circuit).
     On {
@@ -178,28 +148,33 @@ pub enum CliCommands {
 }
 
 const fn about_text() -> &'static str {
-    "A command-line tool to control R413D08 8-channel relay modules via Modbus TCP or RTU."
+    "A command-line tool to control R413D08 8-channel relay modules via Modbus TCP or RTU over serial."
 }
 
 #[derive(Parser, Debug)]
 #[command(version, about=about_text(), long_about = None)]
-pub struct CliArgs {
+pub struct Args {
+    /// Path to the combined YAML configuration file.
+    #[arg(short, long, global = true, default_value = "config.yml")]
+    pub config: PathBuf,
+
     /// Verbosity level (-v, -vv, -vvv).
     #[command(flatten)]
     pub verbose: Verbosity<InfoLevel>,
 
-    /// Connection type (TCP or RTU) and associated command.
+    /// Connection type (TCP or serial) and associated command.
     #[command(subcommand)]
-    pub connection: CliConnection,
+    pub connection: Option<CliConnection>,
 
     /// Modbus I/O timeout duration (e.g., "200ms", "1s").
-    #[arg(value_parser = parse_duration, long, default_value = "200ms")]
-    pub timeout: Duration,
+    #[arg(value_parser = parse_duration, long, global = true)]
+    pub timeout: Option<Duration>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use device_daemon_core::service_cli::ServiceScope;
 
     #[test]
     fn parses_human_duration_units_and_compounds() {
@@ -221,7 +196,7 @@ mod tests {
 
     #[test]
     fn parses_console_daemon_with_interval() {
-        let args = CliArgs::try_parse_from([
+        let args = Args::try_parse_from([
             "relay",
             "tcp",
             "127.0.0.1:502",
@@ -232,16 +207,86 @@ mod tests {
         ])
         .unwrap();
 
-        match args.connection {
+        match args.connection.unwrap() {
             CliConnection::Tcp {
                 command:
-                    CliCommands::Daemon {
-                        poll_interval,
-                        output: DaemonOutput::Console,
-                    },
+                    Some(CliCommands::Daemon {
+                        poll_interval: Some(poll_interval),
+                        output: Some(DaemonOutput::Console),
+                        ..
+                    }),
                 ..
             } => assert_eq!(poll_interval, Duration::from_secs(5)),
             _ => panic!("expected daemon console command"),
         }
+    }
+
+    #[test]
+    fn parses_daemon_output_format() {
+        let args = Args::try_parse_from([
+            "relay",
+            "tcp",
+            "127.0.0.1:502",
+            "daemon",
+            "--format",
+            "individual",
+            "console",
+        ])
+        .unwrap();
+        match args.connection.unwrap() {
+            CliConnection::Tcp {
+                command:
+                    Some(CliCommands::Daemon {
+                        format: Some(OutputFormat::Individual),
+                        output: Some(DaemonOutput::Console),
+                        ..
+                    }),
+                ..
+            } => {}
+            _ => panic!("expected daemon individual format"),
+        }
+    }
+
+    #[test]
+    fn config_can_start_default_daemon_without_connection_arguments() {
+        let args = Args::try_parse_from(["relay", "--config", "relay.yml"]).unwrap();
+        assert_eq!(args.config, PathBuf::from("relay.yml"));
+        assert!(args.connection.is_none());
+    }
+
+    #[test]
+    fn parses_service_status_with_default_system_scope() {
+        let args = Args::try_parse_from(["relay", "service", "status"]).unwrap();
+        let Some(CliConnection::Service {
+            action: ServiceAction::Status(options),
+        }) = args.connection
+        else {
+            panic!("expected service status");
+        };
+        assert_eq!(options.scope, ServiceScope::System);
+    }
+
+    #[test]
+    fn parses_scan_limits_and_force_flag() {
+        let args = Args::try_parse_from([
+            "relay",
+            "serial",
+            "--device",
+            "/dev/ttyUSB1",
+            "scan",
+            "--max-address",
+            "42",
+            "--force",
+        ])
+        .unwrap();
+        let Some(CliConnection::Serial {
+            command: Some(CliCommands::Scan { max_address, force }),
+            ..
+        }) = args.connection
+        else {
+            panic!("expected serial scan command");
+        };
+        assert_eq!(max_address, 42);
+        assert!(force);
     }
 }

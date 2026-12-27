@@ -22,7 +22,7 @@ This Rust project enables communication with an **R413D08 8 Channel Module** usi
 To use this tool, you need:
 - One or more **R413D08 8 Channel Module**.
 - One or more **1-8 Channel Relay Board**.
-- A **USB-to-RS485 converter** (for RTU mode).
+- A **USB-to-RS485 converter** (for serial connections).
 
 ![R413D08 8 Channel Module](/images/r413d08.png)
 
@@ -68,20 +68,23 @@ Ensure you have the following dependencies installed before proceeding:
 
 ## Command-Line Usage
 
-This tool provides a range of commands for device discovery, configuration, and data acquisition.
-The `relay` CLI uses Tokio's asynchronous Modbus clients for both TCP and RTU connections.
+The `relay` CLI uses Tokio's asynchronous Modbus clients for TCP and serial
+connections (Modbus RTU over serial). Runtime settings live in `config.yml`;
+pass `--config <PATH>` to select another file. CLI connection options override
+the configured connection. Running `relay` without a command starts the daemon
+using the configured connection, output mode, and format.
 
 ### Connection Types
-You can connect to the relay module via Modbus RTU (serial) or TCP.
+You can connect to the relay module via Modbus RTU over serial or Modbus TCP.
 
-- **RTU (Serial):**
+- **Serial (Modbus RTU):**
   ```sh
-  relay rtu --address 1 <COMMAND>
+  relay serial --device /dev/ttyUSB0 --address 1 <COMMAND>
   ```
 - **TCP:**
   ```sh
   relay tcp 192.168.0.222:502 <COMMAND>
-  # Or with a specific slave address (default is 1):
+  # Or with a specific slave address:
   relay tcp --slave 1 192.168.0.222:502 <COMMAND>
   ```
 
@@ -99,23 +102,54 @@ relay --help
   relay tcp 192.168.0.222:502 status
   ```
 
+#### Scan for a Module
+
+Scan a TCP endpoint or the serial bus for a module, checking the selected (or
+configured) address first, then the broadcast address, then IDs through 247:
+
+```sh
+relay tcp 192.168.0.222:502 scan
+relay serial --device /dev/ttyUSB0 scan --max-address 31
+```
+
+The scan asks for confirmation because it probes the broadcast address; use
+`--force` to skip the prompt. R413D08 serial scans use the device's fixed
+9600-baud, 8N1 settings.
+
 #### Set Commands
 - **Turn a Relay ON:**
   ```sh
   # Turn on relay 0
-  relay rtu --address 1 on 0
+  relay serial --address 1 on 0
   ```
 - **Turn a Relay OFF:**
   ```sh
   # Turn off relay 3
-  relay rtu --address 1 off 3
+  relay serial --address 1 off 3
   ```
 
 ### Daemon Mode
 
 The daemon polls all eight relay states and reconnects to the device with an
 increasing delay capped at 30 seconds if communication is lost. Press Ctrl-C
-to stop it cleanly.
+to stop it cleanly. The default configuration is in `config.yml`:
+
+```yaml
+connection:
+  mode: tcp
+  timeout: 200ms
+  tcp:
+    address: 127.0.0.1:502
+    slave: 1
+  serial:
+    device: /dev/ttyUSB0
+    address: 1
+daemon:
+  poll_interval: 5s
+output:
+  mode: console
+  format: json
+```
 
 - **Console output:**
   ```sh
@@ -123,52 +157,80 @@ to stop it cleanly.
   ```
 - **MQTT telemetry:**
   ```sh
-  relay rtu --address 1 daemon --poll-interval 5s mqtt --mqtt-config mqtt.yaml
+  relay serial --address 1 daemon --poll-interval 5s mqtt
   ```
+
+Use `--format json` or `--format individual` before `console`/`mqtt` to select
+JSON or individual values. The format and output mode can also be set in
+`config.yml`. MQTT individual mode publishes retained values under
+`<topic>/telemetry/ports/0` through `<topic>/telemetry/ports/7`.
 
 ### MQTT Configuration
 
-Copy [`mqtt-example.yaml`](./mqtt-example.yaml) to `mqtt.yaml`; the daemon loads
-that file from the current directory unless `--mqtt-config <PATH>` is supplied.
-The example shows every shared setting. Invalid configuration is reported as an
-error. TLS uses Rustls, and the daemon keeps running if the broker is
-unavailable.
+MQTT settings are in the same `config.yml` as the connection and daemon
+settings. Invalid configuration is reported as an error. TLS uses Rustls, and
+the daemon keeps running if the broker is unavailable.
 
 The shared settings are `host` (`localhost`), `port` (`1883`), `tls` (`false`),
 optional `username` and `password`, `topic` (`r413d08`), `client_id`
-(`r413d08-controller`), `qos` (`0`, `1`, or `2`; default `0`), and
-`keep_alive_secs` (`30`). Environment overrides are `MQTT_HOST`, `MQTT_PORT`,
-`MQTT_TLS`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`,
-`MQTT_QOS`, and `MQTT_KEEP_ALIVE_SECS`.
+(`r413d08-controller`), `qos` (`0`, `1`, or `2`; default `0`), `keep_alive`
+(`30s`), `allow_control` (`false`), and `allow_daemon_control` (`false`).
+Environment overrides include `MQTT_HOST`, `MQTT_PORT`, `MQTT_TLS`,
+`MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_TOPIC`, `MQTT_CLIENT_ID`, `MQTT_QOS`,
+`MQTT_KEEP_ALIVE`, `MQTT_KEEP_ALIVE_SECS`, `MQTT_ALLOW_CONTROL`, and
+`MQTT_ALLOW_DAEMON_CONTROL`.
 
-All five device daemons use the same retained MQTT contract:
+The daemon uses the shared MQTT topics:
 
-- `<topic>/availability`: daemon status `online`/`offline`, retained at QoS 1;
+- `<topic>/daemon_state`: daemon status `online`/`offline`, retained at QoS 1;
   `offline` is also the MQTT Last Will.
-- `<topic>/device/availability`: device status `online`/`offline`/`unknown`,
+- `<topic>/device_state`: device status `online`/`offline`/`unknown`,
   retained at QoS 1.
-- `<topic>/state`: retained at the configured telemetry QoS, with a JSON
-  envelope containing `schema_version`, `device`, `timestamp_unix_ms`, and
-  `values`.
+- `<topic>/telemetry`: retained at the configured telemetry QoS in JSON mode,
+  with an envelope containing `device`, `timestamp_unix_ms`, and `values`.
 
-Example envelope shape (`values` contains device-specific readings):
+Example envelope shape:
 
 ```json
 {
-  "schema_version": 1,
   "device": "r413d08",
   "timestamp_unix_ms": 1730000000000,
-  "values": {}
+  "values": {
+    "ports": ["open", "close", "open", "close", "open", "close", "open", "close"]
+  }
 }
 ```
 
 #### Device-Specific MQTT Behavior
 
-The R413 `values` object contains a `ports` array with the eight relay states.
-This read-only daemon does not subscribe to MQTT control topics. The old
-`/port/{0..7}`, `/JSON`, and `/r413d08_availability` topics are no longer
-published; migrate consumers to `<topic>/state`. Hardware reconnection uses
-exponential backoff capped at 30 seconds.
+The `values` object contains a `ports` array with the eight relay states.
+Individual mode publishes each port at `<topic>/telemetry/ports/<0..7>`.
+Control is disabled by default. With `allow_control: true`, send `open` or
+`close` to `<topic>/command/device/port/<0..7>`. A JSON payload with `value`
+and optional `request_id` is also accepted, for example
+`{"value":"close","request_id":"relay-1"}`. Results are published to
+`<topic>/command/result`; plain values receive `request_id: null`.
+
+With `allow_daemon_control: true`, the daemon accepts
+`<topic>/command/daemon/poll_interval_secs/set` (integer seconds, either plain
+or JSON with `seconds`) and `<topic>/command/daemon/read_now` (empty or JSON).
+The shared result topic acknowledges the commands. Retained control messages
+are ignored. Restrict broker access with authentication and ACLs before
+enabling remote switching. Hardware reconnection uses exponential backoff
+capped at 30 seconds.
+
+### Operating-System Service
+
+The shared service manager supports `service install`, `uninstall`, `start`,
+`stop`, `status`, and `list`. For example:
+
+```sh
+relay --config /etc/r413d08/config.yml service install --scope system
+relay service status
+```
+
+Installing a service uses the selected configuration file and its directory as
+the service working directory.
 
 ## Library Usage
 

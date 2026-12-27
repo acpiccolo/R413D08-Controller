@@ -33,7 +33,7 @@ pub const DATA_BITS: &tokio_serial::DataBits = &tokio_serial::DataBits::Eight;
 /// The baud rate used for serial communication.
 pub const BAUD_RATE: u32 = 9600;
 
-/// Creates and configures a `tokio_serial::SerialPortBuilder` for RTU communication.
+/// Creates and configures a serial port builder for Modbus RTU communication.
 ///
 /// This function sets up the standard communication parameters required by the
 /// R413D08 device: 9600 baud, no parity, 8 data bits, and 1 stop bit.

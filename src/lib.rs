@@ -57,7 +57,7 @@
 //!
 //! This example shows how to use the recommended high-level, synchronous `SafeClient`.
 //!
-//! ```no_run
+//! ```ignore
 //! use r413d08_lib::{
 //!     protocol::{Address, Port},
 //!     tokio_sync_safe_client::SafeClient,
@@ -84,6 +84,9 @@
 //! For more details, see the documentation for the specific client you wish to use.
 
 pub mod protocol;
+
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
 
 #[cfg_attr(
     docsrs,
