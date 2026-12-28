@@ -2,15 +2,39 @@ use anyhow::{Context, Result};
 use device_daemon_core::{
     mqtt::{
         parse_mqtt_set_payload, process_daemon_command, MqttClient, MqttCommandResult,
-        MqttControlMessage,
+        MqttControlMessage, MqttOutput,
     },
-    CommandEffect, MqttConfig,
+    CommandEffect, MqttConfig, OutputFormat,
 };
 use r413d08_lib::{
     protocol::{Port, PortState},
+    telemetry::DEVICE_TYPE,
     tokio_async_safe_client::SafeClient,
 };
 use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub struct MqttSetup {
+    pub output: MqttOutput,
+    pub client: MqttClient,
+    pub commands: Option<mpsc::Receiver<MqttControlMessage>>,
+}
+
+pub fn setup(config: &MqttConfig, format: OutputFormat) -> Result<MqttSetup> {
+    let filter = Some(format!("{}/command/#", config.topic));
+    let mut output = MqttOutput::new(config, DEVICE_TYPE, format, filter, true)?;
+    let client = output.client();
+    let commands = if config.allow_control || config.allow_daemon_control {
+        output.take_control_receiver()
+    } else {
+        None
+    };
+    Ok(MqttSetup {
+        output,
+        client,
+        commands,
+    })
+}
 
 pub async fn handle_command(
     config: &MqttConfig,
@@ -21,7 +45,7 @@ pub async fn handle_command(
     poll_interval: &mut Duration,
 ) -> Result<CommandEffect> {
     if let Some(command) = mqtt.command_name(&message.topic, "daemon") {
-        return handle_daemon_command(config, mqtt, command, &message.payload, poll_interval).await;
+        return handle_daemon_control(config, mqtt, command, &message.payload, poll_interval).await;
     }
 
     if let Some(command) = mqtt.command_name(&message.topic, "device") {
@@ -41,7 +65,7 @@ pub async fn handle_command(
     Ok(CommandEffect::Continue)
 }
 
-async fn handle_daemon_command(
+async fn handle_daemon_control(
     config: &MqttConfig,
     mqtt: &MqttClient,
     command: &str,

@@ -1,8 +1,22 @@
-use anyhow::{bail, Context, Result};
-use device_daemon_core::{duration::deserialize_duration, validate_poll_interval, MqttConfig};
-pub use device_daemon_core::{OutputFormat, OutputMode};
+use anyhow::{bail, Result};
+pub use device_daemon_core::config::{
+    ConnectionMode, DaemonConfig, OutputConfig, ResolvedConnection as CoreResolvedConnection,
+    TcpConfig,
+};
+pub use device_daemon_core::validate_poll_interval;
+use device_daemon_core::{
+    config::{
+        load_yaml_config, resolve_connection, validate_modbus_address, ConnectionOverrides,
+        SerialDefaults,
+    },
+    duration::deserialize_duration,
+    MqttConfig,
+};
+use r413d08_lib::{protocol as proto, tokio_common::BAUD_RATE};
 use serde::Deserialize;
 use std::{path::Path, time::Duration};
+
+pub const DEFAULT_CONFIG_FILE: &str = "config.yml";
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -15,12 +29,7 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        log::info!("Loading configuration from {}", path.display());
-        let contents = std::fs::read_to_string(path)
-            .with_context(|| format!("Cannot read configuration file {}", path.display()))?;
-        let mut config: Self = yaml_serde::from_str(&contents)
-            .with_context(|| format!("Cannot parse configuration file {}", path.display()))?;
+        let mut config: Self = load_yaml_config(path)?;
         config.mqtt.apply_env_overrides()?;
         config.validate()?;
         Ok(config)
@@ -31,7 +40,79 @@ impl Config {
         validate_poll_interval(self.daemon.poll_interval, "daemon.poll_interval")?;
         self.mqtt.validate()
     }
+
+    pub fn resolve_connection(
+        &self,
+        cli_connection: Option<crate::commandline::Connection>,
+    ) -> Result<(ResolvedConnection, Option<crate::commandline::Commands>)> {
+        use crate::commandline::Connection;
+
+        let serial = SerialDefaults {
+            device: &self.connection.serial.device,
+            baud_rate: BAUD_RATE as u16,
+            address: self.connection.serial.address,
+        };
+
+        match cli_connection {
+            Some(Connection::Tcp {
+                address,
+                slave,
+                command,
+            }) => {
+                let overrides =
+                    ConnectionOverrides::from_tcp(address.as_deref(), slave.map(|value| *value));
+                let resolved = resolve_connection(
+                    ConnectionMode::Tcp,
+                    &self.connection.tcp,
+                    serial,
+                    overrides,
+                    (),
+                    |address| Ok(proto::Address::try_from(address)?),
+                    |baud_rate| Ok(baud_rate as u32),
+                )?;
+                Ok((resolved, command))
+            }
+            Some(Connection::Serial {
+                device,
+                address,
+                command,
+            }) => {
+                let overrides = ConnectionOverrides::from_serial(
+                    device.as_deref(),
+                    None,
+                    address.map(|value| *value),
+                );
+                let resolved = resolve_connection(
+                    ConnectionMode::Serial,
+                    &self.connection.tcp,
+                    serial,
+                    overrides,
+                    (),
+                    |address| Ok(proto::Address::try_from(address)?),
+                    |baud_rate| Ok(baud_rate as u32),
+                )?;
+                Ok((resolved, command))
+            }
+            Some(Connection::Service { .. }) => {
+                bail!("Service commands do not open a Modbus connection")
+            }
+            None => {
+                let resolved = resolve_connection(
+                    self.connection.mode,
+                    &self.connection.tcp,
+                    serial,
+                    ConnectionOverrides::default(),
+                    (),
+                    |address| Ok(proto::Address::try_from(address)?),
+                    |baud_rate| Ok(baud_rate as u32),
+                )?;
+                Ok((resolved, None))
+            }
+        }
+    }
 }
+
+pub type ResolvedConnection = CoreResolvedConnection<proto::Address, u32>;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -62,35 +143,12 @@ impl ConnectionConfig {
         if self.tcp.address.trim().is_empty() {
             bail!("connection.tcp.address must not be empty");
         }
-        validate_address(self.tcp.slave, "connection.tcp.slave")?;
+        device_daemon_core::config::parse_tcp_address(&self.tcp.address)?;
+        validate_modbus_address(self.tcp.slave, true, "connection.tcp.slave")?;
         if self.serial.device.trim().is_empty() {
             bail!("connection.serial.device must not be empty");
         }
-        validate_address(self.serial.address, "connection.serial.address")
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectionMode {
-    Serial,
-    #[default]
-    Tcp,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TcpConfig {
-    pub address: String,
-    pub slave: u8,
-}
-
-impl Default for TcpConfig {
-    fn default() -> Self {
-        Self {
-            address: "127.0.0.1:502".to_owned(),
-            slave: 1,
-        }
+        validate_modbus_address(self.serial.address, true, "connection.serial.address")
     }
 }
 
@@ -114,48 +172,10 @@ impl Default for SerialConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct DaemonConfig {
-    #[serde(deserialize_with = "deserialize_duration")]
-    pub poll_interval: Duration,
-}
-
-impl Default for DaemonConfig {
-    fn default() -> Self {
-        Self {
-            poll_interval: Duration::from_secs(5),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OutputConfig {
-    pub mode: OutputMode,
-    pub format: OutputFormat,
-}
-
-impl Default for OutputConfig {
-    fn default() -> Self {
-        Self {
-            mode: OutputMode::Console,
-            format: OutputFormat::Json,
-        }
-    }
-}
-
-fn validate_address(address: u8, name: &str) -> Result<()> {
-    if address == 0 || (1..=247).contains(&address) {
-        Ok(())
-    } else {
-        bail!("{name} must be in range 0..=247, got {address}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use device_daemon_core::{OutputFormat, OutputMode};
 
     #[test]
     fn parses_runtime_configuration_with_shared_mqtt_settings() {

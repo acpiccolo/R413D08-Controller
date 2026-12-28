@@ -1,22 +1,20 @@
-use crate::{commandline, config, mqtt};
+use crate::{config, mqtt};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use device_daemon_core::{
-    mqtt::{MqttClient, MqttControlMessage, MqttOutput},
+    mqtt::{MqttClient, MqttControlMessage},
     CommandEffect, ConsoleOutput, DaemonConfig as CoreDaemonConfig, Device, EitherOutput,
+    OutputFormat, OutputMode,
 };
-use r413d08_lib::{
-    telemetry::{R413d08Snapshot, DEVICE_TYPE},
-    tokio_async_safe_client::SafeClient,
-};
+use r413d08_lib::{telemetry::R413d08Snapshot, tokio_async_safe_client::SafeClient};
 use std::time::Duration;
 
 struct RelayDevice<'a> {
-    cli_connection: Option<&'a commandline::CliConnection>,
-    connection_config: config::ConnectionConfig,
+    connection: config::ResolvedConnection,
+    timeout: Duration,
     client: Option<SafeClient>,
     mqtt_client: Option<MqttClient>,
-    mqtt_config: device_daemon_core::MqttConfig,
+    mqtt_config: &'a device_daemon_core::MqttConfig,
     poll_interval: Duration,
 }
 
@@ -25,8 +23,7 @@ impl Device<MqttControlMessage> for RelayDevice<'_> {
     type Snapshot = R413d08Snapshot;
 
     async fn connect(&mut self) -> Result<()> {
-        let context =
-            crate::connect_context(self.cli_connection, &self.connection_config, None).await?;
+        let context = crate::connect_context(&self.connection, self.timeout).await?;
         self.client = Some(SafeClient::new(context));
         if let Some(mqtt) = &self.mqtt_client {
             if let Err(error) = mqtt
@@ -59,7 +56,7 @@ impl Device<MqttControlMessage> for RelayDevice<'_> {
             return Ok(CommandEffect::Continue);
         };
         mqtt::handle_command(
-            &self.mqtt_config,
+            self.mqtt_config,
             mqtt_client,
             self.client.as_ref(),
             command,
@@ -75,48 +72,41 @@ impl Device<MqttControlMessage> for RelayDevice<'_> {
 }
 
 pub async fn run(
-    cli_connection: Option<&commandline::CliConnection>,
+    connection: &config::ResolvedConnection,
     config: &config::Config,
     poll_interval: Option<Duration>,
-    output_mode: Option<commandline::DaemonOutput>,
-    output_format: Option<commandline::OutputFormat>,
+    output_mode: Option<OutputMode>,
+    output_format: Option<OutputFormat>,
+    no_json: bool,
 ) -> Result<()> {
     let interval = poll_interval.unwrap_or(config.daemon.poll_interval);
-    let output_format = output_format.unwrap_or(config.output.format);
-    let use_mqtt = match output_mode {
-        Some(commandline::DaemonOutput::Console) => false,
-        Some(commandline::DaemonOutput::Mqtt) => true,
-        None => config.output.mode == config::OutputMode::Mqtt,
-    };
-
-    let (output, mqtt_client, control_receiver) = if use_mqtt {
-        let filter = format!("{}/command/#", config.mqtt.topic);
-        let mut mqtt_output =
-            MqttOutput::new(&config.mqtt, DEVICE_TYPE, output_format, Some(filter), true)
-                .context("Failed to initialize shared MQTT output")?;
-        let mqtt_client = mqtt_output.client();
-        let control_receiver = if config.mqtt.allow_control || config.mqtt.allow_daemon_control {
-            mqtt_output.take_control_receiver()
-        } else {
-            None
-        };
-        (
-            EitherOutput::Second(mqtt_output),
-            Some(mqtt_client),
-            control_receiver,
-        )
+    let output_mode = output_mode.unwrap_or(config.output.mode);
+    let output_format = output_format.unwrap_or(if no_json && output_mode == OutputMode::Console {
+        OutputFormat::Individual
     } else {
-        (
+        config.output.format
+    });
+
+    let (output, mqtt_client, control_receiver) = match output_mode {
+        OutputMode::Console => (
             EitherOutput::First(ConsoleOutput::new(output_format)),
             None,
             None,
-        )
+        ),
+        OutputMode::Mqtt => {
+            let setup = mqtt::setup(&config.mqtt, output_format)?;
+            (
+                EitherOutput::Second(setup.output),
+                Some(setup.client),
+                setup.commands,
+            )
+        }
     };
 
     let device = RelayDevice {
-        cli_connection,
-        connection_config: config.connection.clone(),
-        mqtt_config: config.mqtt.clone(),
+        connection: connection.clone(),
+        timeout: config.connection.timeout,
+        mqtt_config: &config.mqtt,
         mqtt_client,
         client: None,
         poll_interval: interval,

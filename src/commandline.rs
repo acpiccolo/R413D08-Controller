@@ -1,8 +1,9 @@
+use crate::config::DEFAULT_CONFIG_FILE;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 pub use device_daemon_core::duration::parse_duration;
-pub use device_daemon_core::{service_cli::ServiceAction, OutputFormat};
+pub use device_daemon_core::{service_cli::ServiceAction, OutputFormat, OutputMode};
 use r413d08_lib::protocol as proto;
 use std::{path::PathBuf, time::Duration};
 
@@ -16,7 +17,7 @@ fn parse_address(s: &str) -> Result<proto::Address, String> {
 
 /// Defines the connection type and parameters (Modbus TCP or RTU over serial).
 #[derive(Subcommand, Debug, Clone, PartialEq)]
-pub enum CliConnection {
+pub enum Connection {
     /// Connect via Modbus/TCP.
     Tcp {
         /// TCP address (e.g. 192.168.0.222:502)
@@ -27,7 +28,7 @@ pub enum CliConnection {
         slave: Option<proto::Address>,
 
         #[command(subcommand)]
-        command: Option<CliCommands>,
+        command: Option<Commands>,
     },
     /// Connect via Modbus RTU over a serial port.
     Serial {
@@ -40,7 +41,7 @@ pub enum CliConnection {
         address: Option<proto::Address>,
 
         #[command(subcommand)]
-        command: Option<CliCommands>,
+        command: Option<Commands>,
     },
     /// Manage an operating-system service for this configuration.
     Service {
@@ -50,15 +51,7 @@ pub enum CliConnection {
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
-pub enum DaemonOutput {
-    /// Continuously read relay states and print them to the console.
-    Console,
-    /// Continuously read relay states and publish them to an MQTT broker.
-    Mqtt,
-}
-
-#[derive(Subcommand, Debug, Clone, PartialEq)]
-pub enum CliCommands {
+pub enum Commands {
     /// Poll relay states continuously and output them to the console or MQTT.
     Daemon {
         /// Polling interval (for example, "2s" or "1m").
@@ -67,8 +60,9 @@ pub enum CliCommands {
         /// Output as a JSON document or as individual values/topics.
         #[arg(long, value_enum)]
         format: Option<OutputFormat>,
-        #[command(subcommand)]
-        output: Option<DaemonOutput>,
+        /// Console or MQTT output; defaults to config.yml.
+        #[arg(long, value_enum)]
+        output_mode: Option<OutputMode>,
     },
 
     /// Read and display the current state (ON/OFF) of all 8 relays.
@@ -155,16 +149,20 @@ const fn about_text() -> &'static str {
 #[command(version, about=about_text(), long_about = None)]
 pub struct Args {
     /// Path to the combined YAML configuration file.
-    #[arg(short, long, global = true, default_value = "config.yml")]
+    #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_FILE)]
     pub config: PathBuf,
 
     /// Verbosity level (-v, -vv, -vvv).
     #[command(flatten)]
     pub verbose: Verbosity<InfoLevel>,
 
+    /// Print console output as text; this does not change the MQTT output format.
+    #[arg(long, default_value = "false", global = true)]
+    pub no_json: bool,
+
     /// Connection type (TCP or serial) and associated command.
     #[command(subcommand)]
-    pub connection: Option<CliConnection>,
+    pub connection: Option<Connection>,
 
     /// Modbus I/O timeout duration (e.g., "200ms", "1s").
     #[arg(value_parser = parse_duration, long, global = true)]
@@ -203,16 +201,17 @@ mod tests {
             "daemon",
             "--poll-interval",
             "5s",
+            "--output-mode",
             "console",
         ])
         .unwrap();
 
         match args.connection.unwrap() {
-            CliConnection::Tcp {
+            Connection::Tcp {
                 command:
-                    Some(CliCommands::Daemon {
+                    Some(Commands::Daemon {
                         poll_interval: Some(poll_interval),
-                        output: Some(DaemonOutput::Console),
+                        output_mode: Some(OutputMode::Console),
                         ..
                     }),
                 ..
@@ -230,15 +229,16 @@ mod tests {
             "daemon",
             "--format",
             "individual",
+            "--output-mode",
             "console",
         ])
         .unwrap();
         match args.connection.unwrap() {
-            CliConnection::Tcp {
+            Connection::Tcp {
                 command:
-                    Some(CliCommands::Daemon {
+                    Some(Commands::Daemon {
                         format: Some(OutputFormat::Individual),
-                        output: Some(DaemonOutput::Console),
+                        output_mode: Some(OutputMode::Console),
                         ..
                     }),
                 ..
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn parses_service_status_with_default_system_scope() {
         let args = Args::try_parse_from(["relay", "service", "status"]).unwrap();
-        let Some(CliConnection::Service {
+        let Some(Connection::Service {
             action: ServiceAction::Status(options),
         }) = args.connection
         else {
@@ -279,8 +279,8 @@ mod tests {
             "--force",
         ])
         .unwrap();
-        let Some(CliConnection::Serial {
-            command: Some(CliCommands::Scan { max_address, force }),
+        let Some(Connection::Serial {
+            command: Some(Commands::Scan { max_address, force }),
             ..
         }) = args.connection
         else {

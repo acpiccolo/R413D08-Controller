@@ -2,20 +2,17 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use device_daemon_core::{
     minimum_modbus_rtu_delay,
-    scan::{
-        self, AddressPlan, ConfigureResult, FlowControl, Parity, ScanProfile, SerialProbe,
-        SerialSettings,
-    },
+    scan::{self, AddressPlan, ConfigureResult, Parity, ScanProfile, SerialProbe, SerialSettings},
     tcp_scan::{self, TcpProbe, TcpScanProfile},
 };
 use r413d08_lib::{protocol::Address, tokio_async::R413D08, tokio_common::BAUD_RATE};
-use std::{io::Write, time::Duration};
+use std::time::Duration;
 use tokio_modbus::{client::Context as ModbusContext, prelude::SlaveContext, Slave};
 
-use crate::{commandline, config};
+use crate::config;
 
 pub async fn run(
-    connection: &commandline::CliConnection,
+    connection: &config::ResolvedConnection,
     config: &config::Config,
     max_address: u8,
     force: bool,
@@ -29,27 +26,22 @@ pub async fn run(
     }
 
     match connection {
-        commandline::CliConnection::Tcp { slave, .. } => {
-            let default_address =
-                (*slave).unwrap_or(Address::try_from(config.connection.tcp.slave)?);
+        config::ResolvedConnection::Tcp { slave, .. } => {
+            let default_address = *slave;
             if !confirm_single_device(force, "TCP endpoint").await? {
                 println!("TCP scan aborted.");
                 return Ok(());
             }
             scan_tcp(connection, &config.connection, default_address, max_address).await
         }
-        commandline::CliConnection::Serial {
-            address, device, ..
+        config::ResolvedConnection::Serial {
+            device, address, ..
         } => {
-            let default_address =
-                (*address).unwrap_or(Address::try_from(config.connection.serial.address)?);
+            let default_address = *address;
             if !confirm_single_device(force, "RS485 bus").await? {
                 println!("Serial scan aborted.");
                 return Ok(());
             }
-            let device = device
-                .as_deref()
-                .unwrap_or(&config.connection.serial.device);
             scan_serial(
                 device,
                 default_address,
@@ -57,9 +49,6 @@ pub async fn run(
                 config.connection.timeout,
             )
             .await
-        }
-        commandline::CliConnection::Service { .. } => {
-            bail!("A service command cannot be used to scan a Modbus connection")
         }
     }
 }
@@ -78,17 +67,12 @@ async fn confirm_single_device(force: bool, target: &str) -> Result<bool> {
 }
 
 async fn scan_tcp(
-    connection: &commandline::CliConnection,
+    connection: &config::ResolvedConnection,
     config: &config::ConnectionConfig,
     default_address: Address,
     max_address: u8,
 ) -> Result<()> {
-    let context = tokio::time::timeout(
-        config.timeout,
-        crate::connect_context(Some(connection), config, None),
-    )
-    .await
-    .context("Timed out connecting to the TCP endpoint for scanning")??;
+    let context = crate::connect_context(connection, config.timeout).await?;
     let profile = TcpScanProfile {
         default_address: Some(*default_address),
         broadcast_address: Some(0),
@@ -125,11 +109,7 @@ async fn scan_serial(
     let profile = ScanProfile {
         default_serial: serial,
         supported_serial: Vec::new(),
-        addresses: AddressPlan {
-            default: Some(*default_address),
-            broadcast: Some(0),
-            addresses: (1..=max_address).collect(),
-        },
+        addresses: AddressPlan::from_range(1, max_address, Some(*default_address), Some(0), &[]),
         operation_timeout: timeout,
         delay_between_probes: minimum_modbus_rtu_delay(BAUD_RATE)?,
         stop_after_first_match: true,
@@ -164,10 +144,7 @@ impl TcpProbe for R413TcpProbe {
     type Match = Address;
 
     async fn probe(&mut self, address: u8) -> Result<Option<Self::Match>> {
-        print!("Checking Modbus address {address} ... ");
-        std::io::stdout()
-            .flush()
-            .context("Failed to flush scan progress")?;
+        scan::print_probe_progress(format_args!("Checking Modbus address {address} ... "))?;
         self.context.set_slave(Slave(address));
         match R413D08::read_address(&mut self.context).await {
             Ok(device_address) => {
@@ -176,7 +153,7 @@ impl TcpProbe for R413TcpProbe {
             }
             Err(error) => {
                 log::debug!("No R413D08 response at TCP address {address}: {error}");
-                println!("no response.");
+                scan::print_no_response();
                 Ok(None)
             }
         }
@@ -196,22 +173,15 @@ impl SerialProbe for R413SerialProbe {
         if settings != r413_serial_settings() {
             return Ok(ConfigureResult::Unsupported);
         }
-        let builder = r413d08_lib::tokio_common::serial_port_builder(&self.device);
-        let device = self.device.clone();
-        let serial =
-            tokio::task::spawn_blocking(move || tokio_serial::SerialStream::open(&builder))
-                .await
-                .context("Failed while opening the serial scan device")?
-                .with_context(|| format!("Cannot open serial scan device {device}"))?;
+        let Some(serial) = scan::open_serial_port(&self.device, settings).await? else {
+            return Ok(ConfigureResult::Unsupported);
+        };
         self.context = Some(tokio_modbus::client::rtu::attach_slave(serial, Slave(1)));
         Ok(ConfigureResult::Ready)
     }
 
     async fn probe(&mut self, address: u8) -> Result<Option<Self::Match>> {
-        print!("Checking Modbus address {address} ... ");
-        std::io::stdout()
-            .flush()
-            .context("Failed to flush scan progress")?;
+        scan::print_probe_progress(format_args!("Checking Modbus address {address} ... "))?;
         let context = self
             .context
             .as_mut()
@@ -224,7 +194,7 @@ impl SerialProbe for R413SerialProbe {
             }
             Err(error) => {
                 log::debug!("No R413D08 response at serial address {address}: {error}");
-                println!("no response.");
+                scan::print_no_response();
                 Ok(None)
             }
         }
@@ -232,11 +202,5 @@ impl SerialProbe for R413SerialProbe {
 }
 
 const fn r413_serial_settings() -> SerialSettings {
-    SerialSettings {
-        baud_rate: BAUD_RATE,
-        data_bits: 8,
-        parity: Parity::None,
-        stop_bits: 1,
-        flow_control: FlowControl::None,
-    }
+    SerialSettings::new(BAUD_RATE, Parity::None, 1)
 }
